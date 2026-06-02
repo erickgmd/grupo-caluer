@@ -1,318 +1,390 @@
-
 import socket
 import threading
 import json
 import uuid
 import queue
 import time
+import sys
 
-HOST = "127.0.0.1"
-PORT = 5000
+# ── Configuration ─────────────────────────────────────────────────
+MASTER_ID = sys.argv[1] if len(sys.argv) > 1 else "MASTER_A"
+HOST      = "0.0.0.0"   # escuta em todas as interfaces
+PORT      = 10000 
 
-CAPACITY = 5
+IP_MASTER_A = "10.62.206.39"   # nossa máquina
+IP_MASTER_B = "10.62.206.13"   # máquina deles
+MY_IP       = IP_MASTER_A if MASTER_ID == "MASTER_A" else IP_MASTER_B
+
+CAPACITY          = 5
 RELEASE_THRESHOLD = 2
+REQUEST_HELP_TIMEOUT = 5  # criterion 7
 
-neighbors = {
-    "MASTER_B": ("127.0.0.1", 5001)
-}
+# Masters to contact when overloaded — used only by MASTER_A
+NEIGHBORS = (
+    {
+        "MASTER_B": (IP_MASTER_B, 10000),
+        # "MASTER_C": ("...", 5002),  # uncomment for second master (criterion 3)
+    }
+    if MASTER_ID == "MASTER_A"
+    else {}
+)
 
-workers = {}
-borrowed_workers = {}
+# ── Shared state ──────────────────────────────────────────────────
+_lock = threading.Lock()
+
+workers           = {}   # wid -> conn          (all workers connected here)
+idle_workers      = set()  # wids currently idle (between tasks)
+worker_out_queues = {}   # wid -> queue.Queue   (per-worker command channel)
+borrowed_info     = {}   # wid -> original_master_address  (borrowed workers only)
+
 task_queue = queue.Queue()
 
-lock = threading.Lock()
+_bufs = {}  # id(conn) -> leftover bytes string (per-connection recv buffer)
 
 
-def log(message):
-    print(f"[MASTER] {message}")
+# ── I/O helpers ───────────────────────────────────────────────────
+def log(msg):
+    print(f"[{MASTER_ID}] {msg}", flush=True)
 
 
-def send_json(conn, payload):
-    conn.sendall((json.dumps(payload) + "\n").encode())
+def _send(conn, data):
+    conn.sendall((json.dumps(data) + "\n").encode("utf-8"))
 
 
-def receive_json(conn):
-    data = ""
+def _recv(conn):
+    """Thread-safe buffered line reader for one connection."""
+    cid = id(conn)
+    with _lock:
+        buf = _bufs.get(cid, "")
 
-    while "\n" not in data:
-        chunk = conn.recv(4096).decode()
-
+    while "\n" not in buf:
+        try:
+            chunk = conn.recv(4096).decode("utf-8")
+        except Exception:
+            return None
         if not chunk:
             return None
+        buf += chunk
 
-        data += chunk
+    line, remainder = buf.split("\n", 1)
+    with _lock:
+        _bufs[cid] = remainder
 
-    return json.loads(data.strip())
+    line = line.strip()
+    if not line:
+        return _recv(conn)
+    try:
+        return json.loads(line)
+    except Exception:
+        return None
 
 
-def generate_tasks():
-    counter = 0
+def _free_buf(conn):
+    with _lock:
+        _bufs.pop(id(conn), None)
 
+
+# ── Task generation (Master A only) ──────────────────────────────
+def _generate_tasks():
+    ctr = 0
     while True:
         time.sleep(2)
-
-        task_queue.put(f"user_{counter}")
-
-        counter += 1
-
-        log(f"Tarefa adicionada. Fila={task_queue.qsize()}")
+        task_queue.put(f"user_{ctr}")
+        ctr += 1
+        log(f"Task added → queue={task_queue.qsize()}")
 
 
-def monitor_load():
-
+# ── Load monitor (Master A only) ──────────────────────────────────
+def _monitor_load():
     while True:
-
         time.sleep(5)
-
-        current_load = task_queue.qsize()
-
-        if current_load > CAPACITY:
-
-            log("SATURADO. Solicitando workers.")
-
-            request_help(2)
-
-        if current_load < RELEASE_THRESHOLD:
-
-            release_borrowed_workers()
-
-
-def request_help(workers_needed):
-
-    for neighbor_id, address in neighbors.items():
-
-        try:
-
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-
-            sock.settimeout(5)
-
-            sock.connect(address)
-
-            request_id = str(uuid.uuid4())
-
-            payload = {
-                "type": "request_help",
-                "request_id": request_id,
-                "payload": {
-                    "master_id": "MASTER_A",
-                    "current_load": task_queue.qsize(),
-                    "capacity": CAPACITY,
-                    "workers_needed": workers_needed
-                }
-            }
-
-            send_json(sock, payload)
-
-            response = receive_json(sock)
-
-            if not response:
-                continue
-
-            if response["type"] == "response_accepted":
-
-                log("Ajuda aceita.")
-
-                for worker in response["payload"]["worker_details"]:
-                    log(f"Worker recebido: {worker['id']}")
-
-            else:
-
-                log("Ajuda recusada.")
-
-            sock.close()
-
-        except Exception as e:
-            log(f"Erro request_help: {e}")
-
-
-def release_borrowed_workers():
-
-    with lock:
-
-        for worker_id, conn in borrowed_workers.items():
-
-            try:
-
-                payload = {
-                    "type": "command_release",
-                    "request_id": str(uuid.uuid4()),
-                    "payload": {
-                        "original_master_address": "127.0.0.1:5001"
-                    }
-                }
-
-                send_json(conn, payload)
-
-                log(f"Worker liberado: {worker_id}")
-
-            except Exception as e:
-                log(e)
-
-
-def process_worker(conn, message):
-
-    if message["type"] == "register_temporary_worker":
-
-        worker_id = message["payload"]["worker_id"]
-
-        with lock:
-            borrowed_workers[worker_id] = conn
-
-        log(f"Worker temporário registrado: {worker_id}")
-
-    while True:
-
-        try:
-
-            if task_queue.empty():
-
-                send_json(conn, {
-                    "TASK": "NO_TASK"
-                })
-
-            else:
-
-                task = task_queue.get()
-
-                send_json(conn, {
-                    "TASK": "QUERY",
-                    "USER": task
-                })
-
-            response = receive_json(conn)
-
-            if response:
-
-                log(f"STATUS recebido: {response}")
-
-                send_json(conn, {
-                    "STATUS": "ACK"
-                })
-
-            time.sleep(2)
-
-        except Exception as e:
-
-            log(e)
-
-            break
-
-
-def process_master(conn, message):
-
-    if message["type"] == "request_help":
-
-        request_id = message["request_id"]
-
-        available_workers = list(workers.keys())
-
-        if len(available_workers) == 0:
-
-            response = {
-                "type": "response_rejected",
-                "request_id": request_id,
-                "payload": {
-                    "reason": "no_workers_available"
-                }
-            }
-
-            send_json(conn, response)
-
+        load = task_queue.qsize()
+
+        if load > CAPACITY:
+            needed = load - CAPACITY
+            log(f"OVERLOADED load={load}. Requesting {needed} worker(s).")
+            _request_help_concurrent(needed)   # criterion 2
+
+        elif load < RELEASE_THRESHOLD:
+            _release_borrowed_workers()        # criterion 6
+
+
+# ── Criterion 3: concurrent request_help ─────────────────────────
+def _request_help_concurrent(workers_needed):
+    """Spawn one thread per neighbor — all requests run in parallel."""
+    threads = [
+        threading.Thread(
+            target=_request_help_one,
+            args=(nid, addr, workers_needed),
+            daemon=True,
+        )
+        for nid, addr in NEIGHBORS.items()
+    ]
+    for t in threads:
+        t.start()
+
+
+# ── Criteria 1, 7, 8: single neighbor request_help ───────────────
+def _request_help_one(neighbor_id, address, workers_needed):
+    log(f"→ request_help to {neighbor_id} (workers_needed={workers_needed})")
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(REQUEST_HELP_TIMEOUT)  # criterion 7
+        sock.connect(address)
+
+        _send(sock, {
+            "type": "request_help",
+            "request_id": str(uuid.uuid4()),
+            "payload": {
+                "master_id":      MASTER_ID,
+                "master_address": f"{MY_IP}:{PORT}",
+                "current_load":   task_queue.qsize(),
+                "capacity":       CAPACITY,
+                "workers_needed": workers_needed,   # criterion 1
+            },
+        })
+
+        resp = _recv(sock)
+        if resp is None:
+            log(f"No response from {neighbor_id}.")
             return
 
-        selected = available_workers[:2]
+        if resp["type"] == "response_accepted":
+            n = resp["payload"]["workers_offered"]
+            log(f"✓ {neighbor_id} accepted — {n} worker(s) incoming.")
+        elif resp["type"] == "response_rejected":
+            reason = resp["payload"].get("reason", "?")
+            log(f"✗ {neighbor_id} rejected: {reason}")
+        else:
+            log(f"Unexpected response from {neighbor_id}: {resp.get('type')}")
 
-        response = {
-            "type": "response_accepted",
-            "request_id": request_id,
-            "payload": {
-                "workers_offered": len(selected),
-                "worker_details": []
-            }
-        }
+    except socket.timeout:
+        # Criterion 7: no response within 5 s
+        log(f"TIMEOUT: {neighbor_id} did not respond in {REQUEST_HELP_TIMEOUT}s.")
+    except OSError as e:
+        # Criterion 8: connection lost during lending
+        log(f"CONNECTION LOST with {neighbor_id}: {e}")
+    except Exception as e:
+        log(f"Error contacting {neighbor_id}: {e}")
+    finally:
+        if sock:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
-        for wid in selected:
 
-            response["payload"]["worker_details"].append({
-                "id": wid,
-                "address": "local"
-            })
+# ── Criterion 6: release borrowed workers ────────────────────────
+def _release_borrowed_workers():
+    with _lock:
+        to_release = list(borrowed_info.items())
 
-        send_json(conn, response)
+    if not to_release:
+        return
 
-        for wid in selected:
-
-            worker_conn = workers[wid]
-
-            redirect_payload = {
-                "type": "command_redirect",
+    log(f"Load < {RELEASE_THRESHOLD}. Releasing {len(to_release)} borrowed worker(s).")
+    for wid, orig_addr in to_release:
+        q = worker_out_queues.get(wid)
+        if q:
+            q.put({
+                "type": "command_release",
                 "request_id": str(uuid.uuid4()),
-                "payload": {
-                    "new_master_address": "127.0.0.1:5000"
-                }
-            }
-
-            send_json(worker_conn, redirect_payload)
-
-            log(f"Worker {wid} redirecionado.")
+                "payload": {"original_master_address": orig_addr},
+            })
+            log(f"Queued release for borrowed worker {wid} → {orig_addr}.")
+        else:
+            log(f"Worker {wid} already disconnected.")
 
 
-def client_handler(conn):
+# ── Worker serving loop ───────────────────────────────────────────
+def _serve_worker(wid, conn, is_borrowed=False):
+    """
+    Serve tasks to one worker.
+    - Uses a per-worker out_q so redirect/release commands are written by
+      exactly one thread (this one), preventing concurrent socket writes.
+    - Does NOT block waiting for a response after NO_TASK (avoids deadlock).
+    - Criterion 5: borrowed workers receive tasks from Master A's queue.
+    """
+    out_q = queue.Queue()
+    with _lock:
+        workers[wid] = conn
+        idle_workers.add(wid)
+        worker_out_queues[wid] = out_q
 
     try:
+        while True:
+            # Priority: check for redirect or release commands first
+            try:
+                cmd = out_q.get_nowait()
+                _send(conn, cmd)
+                log(f"Sent {cmd['type']} to worker {wid}.")
+                break
+            except queue.Empty:
+                pass
 
-        first_message = receive_json(conn)
+            # Mark idle before deciding what to send
+            with _lock:
+                idle_workers.add(wid)
 
-        if not first_message:
-            return
+            if task_queue.empty():
+                _send(conn, {"TASK": "NO_TASK"})
+                # Do NOT wait for a response — worker sends nothing back for NO_TASK.
+                # Poll again after a short delay.
+                time.sleep(2)
+                continue
 
-        if first_message.get("type") == "request_help":
+            with _lock:
+                idle_workers.discard(wid)
 
-            process_master(conn, first_message)
+            task = task_queue.get()
+            _send(conn, {"TASK": "QUERY", "USER": task})
+            log(f"Task '{task}' → worker {wid}. Queue={task_queue.qsize()}")
 
-        elif first_message.get("type") == "register_temporary_worker":
+            resp = _recv(conn)
+            if resp is None:
+                log(f"Worker {wid} disconnected mid-task.")
+                task_queue.put(task)  # re-queue the unfinished task
+                break
 
-            process_worker(conn, first_message)
-
-        elif first_message.get("WORKER") == "ALIVE":
-
-            worker_id = first_message["WORKER_UUID"]
-
-            workers[worker_id] = conn
-
-            log(f"Worker local conectado: {worker_id}")
-
-            process_worker(conn, first_message)
+            _send(conn, {"STATUS": "ACK"})
+            time.sleep(0.5)
 
     except Exception as e:
-        log(e)
+        log(f"Serve error for {wid}: {e}")
+
+    finally:
+        with _lock:
+            workers.pop(wid, None)
+            idle_workers.discard(wid)
+            worker_out_queues.pop(wid, None)
+            borrowed_info.pop(wid, None)
+        _free_buf(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+        log(f"Worker {wid} removed.")
 
 
-def server():
+# ── Master B: handle request_help ────────────────────────────────
+def _handle_request_help(conn, msg):
+    """
+    Respond to request_help from another master.
+    - Criterion 1: honor workers_needed, use only idle workers.
+    - Criterion 9: catch-all for unknown types is in _handle_conn.
+    """
+    rid            = msg["request_id"]
+    payload        = msg["payload"]
+    requester_id   = payload.get("master_id", "?")
+    master_address = payload.get("master_address", "127.0.0.1:5000")
+    workers_needed = int(payload.get("workers_needed", 1))
 
-    server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    log(f"request_help from {requester_id}: workers_needed={workers_needed}")
 
-    server_socket.bind((HOST, PORT))
+    with _lock:
+        available = list(idle_workers)[:workers_needed]  # criterion 1: idle only
 
-    server_socket.listen()
+    if not available:
+        log("No idle workers. Rejecting request_help.")
+        _send(conn, {
+            "type": "response_rejected",
+            "request_id": rid,
+            "payload": {"reason": "no_workers_available"},
+        })
+        return
 
-    log(f"Master ativo em {HOST}:{PORT}")
+    log(f"Accepting: offering {len(available)} worker(s) to {requester_id}.")
+    _send(conn, {
+        "type": "response_accepted",
+        "request_id": rid,
+        "payload": {
+            "workers_offered": len(available),
+            "worker_details":  [{"id": w, "address": "redirect"} for w in available],
+        },
+    })
 
-    threading.Thread(target=generate_tasks).start()
+    # Remove from idle set and queue command_redirect via each worker's out_q
+    with _lock:
+        idle_workers.difference_update(available)
 
-    threading.Thread(target=monitor_load).start()
+    for wid in available:
+        q = worker_out_queues.get(wid)
+        if q:
+            q.put({
+                "type": "command_redirect",
+                "request_id": str(uuid.uuid4()),
+                "payload": {"new_master_address": master_address},
+            })
+            log(f"Queued redirect for worker {wid} → {master_address}.")
+        else:
+            log(f"Worker {wid} out_q not found (already gone?).")
+
+
+# ── Connection dispatcher ─────────────────────────────────────────
+def _handle_conn(conn, addr):
+    try:
+        msg = _recv(conn)
+        if msg is None:
+            return
+
+        mtype = msg.get("type") or msg.get("WORKER")
+
+        if mtype == "request_help":
+            _handle_request_help(conn, msg)
+
+        elif mtype == "register_temporary_worker":
+            # Criterion 4: borrowed worker connecting after command_redirect
+            wid  = msg["payload"]["worker_id"]
+            orig = msg["payload"].get("original_master_address", "")
+            log(f"Temporary worker {wid} registered (from {orig}).")
+            with _lock:
+                borrowed_info[wid] = orig
+            _serve_worker(wid, conn, is_borrowed=True)
+
+        elif mtype == "ALIVE":
+            wid = msg["WORKER_UUID"]
+            log(f"Local worker {wid} connected.")
+            _serve_worker(wid, conn, is_borrowed=False)
+
+        else:
+            # Criterion 9: unknown message type
+            log(f"Unknown message type received: {mtype!r}. Sending error response.")
+            _send(conn, {
+                "type": "error",
+                "payload": {
+                    "reason":        "unknown_type",
+                    "received_type": str(mtype),
+                },
+            })
+
+    except Exception as e:
+        log(f"Handler error from {addr}: {e}")
+    finally:
+        _free_buf(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+# ── Server ────────────────────────────────────────────────────────
+def _server():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((HOST, PORT))
+    srv.listen()
+    log(f"Listening on {HOST}:{PORT}")
+
+    if MASTER_ID == "MASTER_A":
+        threading.Thread(target=_generate_tasks, daemon=True).start()
+        threading.Thread(target=_monitor_load,   daemon=True).start()
 
     while True:
-
-        conn, addr = server_socket.accept()
-
-        thread = threading.Thread(
-            target=client_handler,
-            args=(conn,)
-        )
-
-        thread.start()
+        conn, addr = srv.accept()
+        threading.Thread(
+            target=_handle_conn, args=(conn, addr), daemon=True
+        ).start()
 
 
-server()
+_server()
