@@ -5,6 +5,11 @@ import uuid
 import queue
 import time
 import sys
+import os
+import ssl
+import platform
+import datetime
+import psutil
 
 # ── Configuration ─────────────────────────────────────────────────
 MASTER_ID = sys.argv[1] if len(sys.argv) > 1 else "MASTER_A"
@@ -28,6 +33,15 @@ NEIGHBORS = (
     if MASTER_ID == "MASTER_A"
     else {}
 )
+
+# ── Supervisor monitor configuration ─────────────────────────────
+TCP_SOCKET_HOST  = "nuted-ia.dev"
+TCP_SOCKET_PORT  = 443
+TCP_SOCKET_SNI   = "nuted-ia.dev"
+MONITOR_INTERVAL = 10  # seconds between each report
+
+SERVER_UUID  = os.environ.get("SERVER_UUID", "MASTER_14")
+HOSTNAME_DNS = socket.gethostname()
 
 # ── Shared state ──────────────────────────────────────────────────
 _lock = threading.Lock()
@@ -368,6 +382,143 @@ def _handle_conn(conn, addr):
             pass
 
 
+# ── Sprint-4 metrics monitor ──────────────────────────────────────
+def _collect_system_metrics():
+    uptime = int(time.time() - psutil.boot_time())
+
+    try:
+        load1, load5, _ = psutil.getloadavg()
+    except (AttributeError, NotImplementedError, OSError):
+        cpu_now = psutil.cpu_percent(interval=None)
+        cores   = psutil.cpu_count() or 1
+        load1 = load5 = round(cpu_now / 100 * cores, 2)
+
+    cpu_pct      = psutil.cpu_percent(interval=1)
+    cpu_logical  = psutil.cpu_count(logical=True)  or 1
+    cpu_physical = psutil.cpu_count(logical=False) or cpu_logical
+
+    mem  = psutil.virtual_memory()
+    root = "C:\\" if platform.system() == "Windows" else "/"
+    disk = psutil.disk_usage(root)
+
+    return {
+        "uptime_seconds":  uptime,
+        "load_average_1m": round(float(load1), 2),
+        "load_average_5m": round(float(load5), 2),
+        "cpu": {
+            "usage_percent":  round(cpu_pct, 2),
+            "count_logical":  cpu_logical,
+            "count_physical": cpu_physical,
+        },
+        "memory": {
+            "total_mb":     mem.total    // (1024 * 1024),
+            "available_mb": mem.available // (1024 * 1024),
+            "percent_used": round(mem.percent, 2),
+            "memory_used":  mem.used     // (1024 * 1024),
+        },
+        "disk": {
+            "total_gb":    round(disk.total / (1024 ** 3), 1),
+            "free_gb":     round(disk.free  / (1024 ** 3), 1),
+            "percent_used": round(disk.percent, 1),
+        },
+    }
+
+
+def _collect_farm_state():
+    with _lock:
+        n_total    = len(workers)
+        n_idle     = len(idle_workers)
+        borrowed   = dict(borrowed_info)
+
+    n_busy      = n_total - n_idle
+    n_received  = len(borrowed)
+    borrowed_list = [
+        {"direction": "in", "peer_uuid": orig_addr}
+        for orig_addr in borrowed.values()
+    ]
+
+    return {
+        "workers": {
+            "total_registered":        n_total,
+            "workers_utilization":     n_busy,
+            "workers_alive":           n_total,
+            "workers_idle":            n_idle,
+            "workers_borrowed":        0,
+            "workers_received":        n_received,
+            "workers_failed":          0,
+            "workers_home":            n_total - n_received,
+            "workers_available_capacity": n_idle,
+            "borrowed_workers":        borrowed_list,
+        },
+        "tasks": {
+            "tasks_pending":    task_queue.qsize(),
+            "tasks_running":    n_busy,
+            "tasks_completed":  0,
+            "tasks_failed":     0,
+            "oldest_task_age_s": 0,
+        },
+    }
+
+
+def _collect_neighbors():
+    now = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    return [
+        {
+            "server_uuid":    nid.lower(),
+            "status":         "available",
+            "last_heartbeat": now,
+        }
+        for nid in NEIGHBORS
+    ]
+
+
+def _build_payload():
+    now = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "server_uuid":     SERVER_UUID,
+        "hostname":        f"{HOSTNAME_DNS}.farm.local",
+        "role":            "master",
+        "task":            "performance_report",
+        "timestamp":       now,
+        "message_id":      str(uuid.uuid4()),
+        "payload_version": "sprint4-monitor",
+        "performance": {
+            "system": _collect_system_metrics(),
+            "farm_state": _collect_farm_state(),
+            "config_thresholds": {
+                "max_task":           CAPACITY,
+                "warn_cpu_percent":   85,
+                "warn_memory_percent": 85,
+                "release_task":       RELEASE_THRESHOLD,
+            },
+            "neighbors": _collect_neighbors(),
+        },
+    }
+
+
+def _send_metrics():
+    try:
+        payload = _build_payload()
+        data    = (json.dumps(payload) + "\n").encode("utf-8")
+
+        ctx     = ssl.create_default_context()
+        raw     = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        raw.settimeout(10)
+        tls_sock = ctx.wrap_socket(raw, server_hostname=TCP_SOCKET_SNI)
+        tls_sock.connect((TCP_SOCKET_HOST, TCP_SOCKET_PORT))
+        tls_sock.sendall(data)
+        tls_sock.close()
+        log(f"[monitor] Metrics sent ({len(data)} bytes).")
+    except Exception as e:
+        log(f"[monitor] Failed to send metrics: {e}")
+
+
+def _metrics_monitor():
+    while True:
+        time.sleep(MONITOR_INTERVAL)
+        _send_metrics()
+
+
 # ── Server ────────────────────────────────────────────────────────
 def _server():
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -375,6 +526,8 @@ def _server():
     srv.bind((HOST, PORT))
     srv.listen()
     log(f"Listening on {HOST}:{PORT}")
+
+    threading.Thread(target=_metrics_monitor, daemon=True).start()
 
     if MASTER_ID == "MASTER_A":
         threading.Thread(target=_generate_tasks, daemon=True).start()
