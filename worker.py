@@ -5,7 +5,7 @@ import random
 import time
 import sys
 
-MASTER_HOST = "10.62.206.13"   # IP da máquina do MASTER_B
+MASTER_HOST = "10.62.206.14"   # IP da máquina do MASTER_B
 MASTER_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 10000
 
 WORKER_ID       = str(uuid.uuid4())[:8]

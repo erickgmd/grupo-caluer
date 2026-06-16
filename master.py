@@ -6,7 +6,6 @@ import queue
 import time
 import sys
 import os
-import ssl
 import platform
 import datetime
 import psutil
@@ -16,13 +15,14 @@ MASTER_ID = sys.argv[1] if len(sys.argv) > 1 else "MASTER_A"
 HOST      = "0.0.0.0"   # escuta em todas as interfaces
 PORT      = 10000 
 
-IP_MASTER_A = "10.62.206.39"   # nossa máquina
-IP_MASTER_B = "10.62.206.13"   # máquina deles
+IP_MASTER_A = "10.62.206.16"   # nossa máquina
+IP_MASTER_B = "10.62.206.14"   # máquina deles
 MY_IP       = IP_MASTER_A if MASTER_ID == "MASTER_A" else IP_MASTER_B
 
 CAPACITY          = 5
 RELEASE_THRESHOLD = 2
-REQUEST_HELP_TIMEOUT = 5  # criterion 7
+REQUEST_HELP_TIMEOUT = 5
+
 
 # Masters to contact when overloaded — used only by MASTER_A
 NEIGHBORS = (
@@ -35,9 +35,9 @@ NEIGHBORS = (
 )
 
 # ── Supervisor monitor configuration ─────────────────────────────
-TCP_SOCKET_HOST  = "nuted-ia.dev"
-TCP_SOCKET_PORT  = 443
-TCP_SOCKET_SNI   = "nuted-ia.dev"
+TCP_SOCKET_HOST  = "10.62.206.206"
+TCP_SOCKET_PORT  = 8000
+TCP_SOCKET_SNI   = "10.62.206.206"
 MONITOR_INTERVAL = 10  # seconds between each report
 
 SERVER_UUID  = os.environ.get("SERVER_UUID", "MASTER_14")
@@ -476,7 +476,7 @@ def _build_payload():
     now = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
     return {
         "server_uuid":     SERVER_UUID,
-        "hostname":        f"{HOSTNAME_DNS}.farm.local",
+        "hostname":        "MASTER-14.farm.local",
         "role":            "master",
         "task":            "performance_report",
         "timestamp":       now,
@@ -501,13 +501,11 @@ def _send_metrics():
         payload = _build_payload()
         data    = (json.dumps(payload) + "\n").encode("utf-8")
 
-        ctx     = ssl.create_default_context()
-        raw     = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        raw.settimeout(10)
-        tls_sock = ctx.wrap_socket(raw, server_hostname=TCP_SOCKET_SNI)
-        tls_sock.connect((TCP_SOCKET_HOST, TCP_SOCKET_PORT))
-        tls_sock.sendall(data)
-        tls_sock.close()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(10)
+        sock.connect((TCP_SOCKET_HOST, TCP_SOCKET_PORT))
+        sock.sendall(data)
+        sock.close()
         log(f"[monitor] Metrics sent ({len(data)} bytes).")
     except Exception as e:
         log(f"[monitor] Failed to send metrics: {e}")
